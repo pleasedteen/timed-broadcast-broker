@@ -1,0 +1,20 @@
+{
+  "name": "local-msg-broker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "description": "本地机房维护通知广播代理：即时/预约发布、撤回、统一顺序、独立确认与保留期回收",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsx src/main.ts",
+    "test": "tsc -p tsconfig.json && NODE_OPTIONS=--no-warnings tsx --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
