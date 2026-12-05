@@ -47,6 +47,8 @@ server.listen(port, () => {
 });
 
 const shutdown = (): void => {
+  // 先把所有挂起的限时等待立刻释放为空、撤销到点定时器，再关监听与数据库。
+  broker.close();
   server.close(() => {
     db.close();
     process.exit(0);

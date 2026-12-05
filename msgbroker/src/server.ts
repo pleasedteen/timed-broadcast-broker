@@ -10,7 +10,7 @@ import type { FakeClock } from './clock.js';
  *   POST /notices/:id/revoke      {}                            到点前撤回预约
  * 订阅者（值班终端/巡检程序）：
  *   POST /subscribe               { id? }                       登记订阅
- *   POST /subscribe/:id/receive   {}                            领取下一条
+ *   POST /subscribe/:id/receive   { waitMs? }                   领取下一条（可选限时等待）
  *   POST /subscribe/:id/ack       { seq }                       确认通知
  *   POST /subscribe/:id/ack-gap   {}                            确认连续缺口
  * 管理：
@@ -103,7 +103,16 @@ async function handle(
 
   m = path.match(/^\/subscribe\/([^/]+)\/receive$/);
   if (m) {
-    sendJson(res, 200, broker.receive(decodeURIComponent(m[1] as string)));
+    const subId = decodeURIComponent(m[1] as string);
+    const waitMs = body?.waitMs === undefined ? 0 : Number(body.waitMs);
+    if (!Number.isInteger(waitMs) || waitMs < 0) {
+      throw new Error('字段 waitMs 必须是非负整数毫秒');
+    }
+    if (waitMs === 0) {
+      sendJson(res, 200, broker.receive(subId));
+      return;
+    }
+    await waitAndRespond(res, broker, subId, waitMs);
     return;
   }
 
@@ -148,4 +157,32 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 function sendError(res: ServerResponse, status: number, message: string): void {
   sendJson(res, status, { error: message });
+}
+
+/**
+ * 限时等待后回包。等待期间连接断开（响应流的 close 且尚未回包）立刻取消等待、
+ * 释放定时器与全局唤醒登记；服务关停时 broker.close() 也会让等待立即兑现为空。
+ * 超时/收到内容一律以 200 回包（超时就是 { kind: 'empty' }）。
+ */
+async function waitAndRespond(
+  res: ServerResponse,
+  broker: Broker,
+  subscriberId: string,
+  waitMs: number,
+): Promise<void> {
+  const abort = new AbortController();
+  // 用响应的 close：请求体已读完后 req 的 close 可能已触发，不能用来判断断线。
+  // 响应流正常结束时 writableEnded 已为 true，不会误判。
+  const onClose = (): void => {
+    if (!res.writableEnded) abort.abort();
+  };
+  res.once('close', onClose);
+  const handle = broker.receiveWait(subscriberId, waitMs, abort.signal);
+  try {
+    const result = await handle.result;
+    // 连接已断开/已回包就不再写；handle 已在 aborted 时以空结果收尾。
+    if (!res.writableEnded && !abort.signal.aborted) sendJson(res, 200, result);
+  } finally {
+    res.removeListener('close', onClose);
+  }
 }

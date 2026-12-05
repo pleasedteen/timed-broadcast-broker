@@ -7,12 +7,29 @@ import type {
   NoticeRow,
   PublishResult,
   SubRow,
+  WaitHandle,
 } from './types.js';
 import type { Clock } from './clock.js';
+
+/** 单次等待时长上限，避免异常大的值把定时器顶到 2^31 之外。 */
+const MAX_WAIT_MS = 2_147_483_647;
+
+function settled(r: DeliverResult): WaitHandle {
+  return { result: Promise.resolve(r), cancel: () => {} };
+}
 
 export interface BrokerOptions {
   /** 保留时长（毫秒），从每条通知的可投递时刻起算，停机时间也包含在内。 */
   retentionMs: number;
+}
+
+/** 一个等待中的领取请求：wake() 重新尝试领取，nextAt 是它自己下一次该被唤醒的时刻。 */
+interface Waiter {
+  wake(): void;
+  /** 立刻以 empty 兑现并释放资源（关停用）。 */
+  cancel(): void;
+  /** 该订阅游标之后最近一条通知的可投递时刻；null 表示只能等发布/超时。 */
+  nextAt: number | null;
 }
 
 /**
@@ -30,6 +47,13 @@ export class Broker {
   readonly retentionMs: number;
   private readonly seqStmt;
   private nextSeqValue = 0;
+
+  /** 当前所有在等待的领取请求（按登记顺序）。 */
+  private waiters = new Set<Waiter>();
+  /** 当前登记着的“最早预约到点”唤醒；同一时刻只留一份。 */
+  private wakeTimer: { at: number; cancel: () => void } | null = null;
+  /** 服务退出时置位：之后不再接受等待，立即返回 empty。 */
+  private closed = false;
 
   constructor(db: DatabaseSync, clock: Clock, opts: BrokerOptions) {
     if (!Number.isInteger(opts.retentionMs) || opts.retentionMs <= 0) {
@@ -60,6 +84,89 @@ export class Broker {
       (a[0] === b[0] &&
         (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])))
     );
+  }
+
+  // ---------------- 等待 / 唤醒 ----------------
+
+  /**
+   * 唤醒所有等待的领取请求：让它们重新（异步地）跑一次领取事务。
+   * 不在这里直接读库——每个订阅的下一条要按它自己的游标在事务里重算。
+   * 每次唤醒后整体重算并收缩到点定时器。
+   */
+  private wakeAll(): void {
+    if (!this.closed) this.wakeTimer = this.cancelTimer(this.wakeTimer);
+    if (this.waiters.size === 0) return;
+    const batch = [...this.waiters];
+    this.waiters.clear();
+    for (const w of batch) w.wake();
+    // 各 waiter.wake() 里会重新 add + 刷新 wakeTimer，见 refreshWake。
+  }
+
+  private cancelTimer(t: { at: number; cancel: () => void } | null): null {
+    if (t) t.cancel();
+    return null;
+  }
+
+  /**
+   * 按订阅自己的游标算出“下一次该唤醒时刻”：游标之后最早一条通知的可投递时刻。
+   * scheduled 未到点的项也算，因为到点后它就是可领内容；已被冻结缺口挡住、
+   * 或根本没有后续通知时返回 null（这种情况只能靠发布/撤回或超时来推进）。
+   * 需在事务内调用。
+   */
+  private nextWakeAt(sub: SubRow): number | null {
+    if (sub.pending_to_seq !== null) return null;
+    const row = this.db
+      .prepare(
+        `SELECT deliver_at FROM notices
+           WHERE status IN ('active', 'scheduled')
+             AND (deliver_at, publish_at, seq) > (?, ?, ?)
+           ORDER BY deliver_at, publish_at, seq
+           LIMIT 1`,
+      )
+      .get(sub.cur_deliver_at, sub.cur_publish_at, sub.cur_seq) as
+      | { deliver_at: number }
+      | undefined;
+    return row ? row.deliver_at : null;
+  }
+
+  /**
+   * 按所有等待器各自的 nextAt 重算“全局最早的到点时刻”，只保留一个定时器。
+   * 多个等待请求指向同一到点时刻时天然共用这一次唤醒；撤回缩短/删除了最近的
+   * 预约后，下一次 refreshWake 会把定时器收缩到新的最早时刻，不会残留僵尸登记。
+   */
+  private refreshWake(): void {
+    if (this.closed) {
+      this.wakeTimer = this.cancelTimer(this.wakeTimer);
+      return;
+    }
+    let earliest: number | null = null;
+    for (const w of this.waiters) {
+      if (w.nextAt !== null && (earliest === null || w.nextAt < earliest)) {
+        earliest = w.nextAt;
+      }
+    }
+    if (earliest === null) {
+      this.wakeTimer = this.cancelTimer(this.wakeTimer);
+      return;
+    }
+    if (this.wakeTimer && this.wakeTimer.at === earliest) return; // 已覆盖
+    this.wakeTimer = this.cancelTimer(this.wakeTimer);
+    const entry = { at: earliest, cancel: () => {} };
+    entry.cancel = this.clock.scheduleAt(earliest, () => {
+      if (this.wakeTimer === entry) this.wakeTimer = null;
+      this.wakeAll();
+    });
+    this.wakeTimer = entry;
+  }
+
+  /** 当前是否还有登记中的定时唤醒（测试观测用）。 */
+  hasPendingWake(): boolean {
+    return this.wakeTimer !== null;
+  }
+
+  /** 当前在等待的请求数（测试观测用）。 */
+  pendingWaitCount(): number {
+    return this.waiters.size;
   }
 
   /** 在当前事务里取下一个受理序号，并立刻持久化（重启不发重号）。 */
@@ -95,14 +202,14 @@ export class Broker {
     if (deliverAt !== undefined && !Number.isInteger(deliverAt)) {
       throw new Error('deliverAt 必须是整数毫秒时间戳');
     }
-    return this.tx(() => {
+    const result = this.tx(() => {
       this.reapLocked();
       const now = this.now();
       const at = deliverAt !== undefined && deliverAt > now ? deliverAt : now;
       const seq = this.nextSeq();
       const id = randomUUID();
       const expiresAt = at + this.retentionMs;
-      const status = at > now ? 'scheduled' : 'active';
+      const status: 'active' | 'scheduled' = at > now ? 'scheduled' : 'active';
       this.db
         .prepare(
           `INSERT INTO notices
@@ -112,6 +219,9 @@ export class Broker {
         .run(id, seq, body, now, at, expiresAt, status);
       return { id, seq, status, deliverAt: at, expiresAt };
     });
+    // 提交之后再唤醒：等待者会各自开事务、按自己的游标重新领取。
+    this.wakeAll();
+    return result;
   }
 
   /**
@@ -120,7 +230,7 @@ export class Broker {
    * @returns true 撤回成功；false 通知不存在 / 已到点 / 已回收
    */
   revoke(id: string): boolean {
-    return this.tx(() => {
+    const ok = this.tx(() => {
       this.reapLocked();
       const row = this.db
         .prepare('SELECT * FROM notices WHERE id = ?')
@@ -137,6 +247,9 @@ export class Broker {
         .run(row.seq, row.publish_at, row.deliver_at, row.expires_at, this.now());
       return true;
     });
+    // 撤回可能取消了某个等待者正在等的“最近预约”：唤醒它们重算唤醒时刻/结果。
+    if (ok) this.wakeAll();
+    return ok;
   }
 
   // ---------------- 订阅登记 ----------------
@@ -262,24 +375,38 @@ export class Broker {
   }
 
   /**
-   * 领取下一条。按订阅自己的游标返回三种结果：
+   * 领当下一次内容（立即返回，不等待）。按订阅自己的游标返回三种结果：
    *  - gap：游标之后的序列位置已过期，先给连续缺口的范围与准确条数，
    *          需调用 ackGap 确认后才能继续；
    *  - notice：一条可投递通知（未确认且未过期的会原样重投）；
    *  - empty：暂时没有可领内容（含预约未到点的情况）。
+   *
+   * 登记等待的 nextAt：如果调用方是在等待中，尚有可等内容时用它安排
+   * “预约到点/超时/发布唤醒”。立即路径不传，免得空闲轮询也挂定时器。
    */
-  receive(subscriberId: string): DeliverResult {
+  private tryReceive(
+    subscriberId: string,
+    registerWait: boolean,
+  ): { result: DeliverResult; nextAt: number | null } {
     return this.tx(() => {
       this.reapLocked();
       const sub = this.getSub(subscriberId);
+      const empty = (nextAt: number | null): {
+        result: DeliverResult;
+        nextAt: number | null;
+      } => ({ result: { kind: 'empty' }, nextAt });
 
       // 上一次报告的缺口还没确认，继续报告同一份（范围与条数已冻结，不随后续变化而改变）。
+      // 有冻结缺口时不算“可等”，等待请求会立即返回 gap。
       if (sub.pending_to_seq !== null) {
         return {
-          kind: 'gap',
-          fromSeq: sub.pending_from_seq as number,
-          toSeq: sub.pending_to_seq,
-          count: sub.pending_count as number,
+          result: {
+            kind: 'gap',
+            fromSeq: sub.pending_from_seq as number,
+            toSeq: sub.pending_to_seq,
+            count: sub.pending_count as number,
+          },
+          nextAt: null,
         };
       }
 
@@ -310,17 +437,23 @@ export class Broker {
       }[];
 
       const head = stream[0];
-      if (!head) return { kind: 'empty' };
+      if (!head) {
+        // 没内容可领：等待中的请求按“游标之后最近的可投递时刻”安排定时唤醒。
+        return empty(registerWait ? this.nextWakeAt(sub) : null);
+      }
 
       if (head.kind === 'notice') {
         return {
-          kind: 'notice',
-          id: head.id as string,
-          seq: head.seq,
-          body: head.body as string,
-          publishAt: head.publish_at,
-          deliverAt: head.deliver_at,
-          expiresAt: head.expires_at,
+          result: {
+            kind: 'notice',
+            id: head.id as string,
+            seq: head.seq,
+            body: head.body as string,
+            publishAt: head.publish_at,
+            deliverAt: head.deliver_at,
+            expiresAt: head.expires_at,
+          },
+          nextAt: null,
         };
       }
 
@@ -344,12 +477,159 @@ export class Broker {
         .run(head.seq, last.seq, count, last.deliver_at, last.publish_at, sub.id);
 
       return {
-        kind: 'gap',
-        fromSeq: head.seq,
-        toSeq: last.seq,
-        count,
+        result: {
+          kind: 'gap',
+          fromSeq: head.seq,
+          toSeq: last.seq,
+          count,
+        },
+        nextAt: null,
       };
     });
+  }
+
+  /**
+   * 领取下一条，立即返回。
+   *
+   * 带 waitMs（>0）时：若此刻没有可领内容，就挂起等待，直到
+   *  - 即时发布提交后唤醒（拿到 notice）；
+   *  - 预约到点被定时唤醒（拿到 notice，或到点后已过期的 gap）；
+   *  - 达到 waitMs 仍没有内容（返回 empty）；
+   *  - 调用方 cancel（连接断开）或服务关停（返回 empty）。
+   * 若一开始就有可领通知或冻结缺口，照常立即返回。等待不占写事务、
+   * 也不轮询数据库：每次唤醒只重新跑一次领取事务。
+   * 等待按请求实际耗时（墙上单调时间）计，与代理时钟无关。
+   */
+  receive(subscriberId: string): DeliverResult {
+    return this.tryReceive(subscriberId, false).result;
+  }
+
+  /** 限时等待领取：返回可取消的句柄。waitMs 必须为正整数。 */
+  receiveWait(
+    subscriberId: string,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): WaitHandle {
+    if (!Number.isInteger(waitMs) || waitMs <= 0 || waitMs > MAX_WAIT_MS) {
+      throw new Error('waitMs 必须是 1 到 2147483647 之间的整数');
+    }
+    // 先同步跑一次并算出 nextAt：已有可领通知/冻结缺口时立即返回，不挂起。
+    // 这一次的结果直接交给 waitFor 复用，避免挂起后再多开一次事务。
+    const first = this.tryReceive(subscriberId, true);
+    if (first.result.kind !== 'empty') return settled(first.result);
+    if (this.closed || signal?.aborted) return settled({ kind: 'empty' });
+    return this.waitFor(subscriberId, waitMs, first.nextAt, signal);
+  }
+
+  /** 挂起一个等待请求。等待按请求实际耗时（墙上单调时间）计，与代理时钟无关。 */
+  private waitFor(
+    subscriberId: string,
+    waitMs: number,
+    initialNextAt: number | null,
+    signal: AbortSignal | undefined,
+  ): WaitHandle {
+    const deadline = performance.now() + waitMs;
+    let resolve!: (r: DeliverResult) => void;
+    const result = new Promise<DeliverResult>((res) => {
+      resolve = res;
+    });
+
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
+
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      onAbort = null;
+      this.waiters.delete(waiter);
+      // 释放后按剩余等待者各自的 first 到点时刻重算最早的定时唤醒，
+      // 避免残留已无人等待的僵尸登记。
+      this.refreshWake();
+    };
+
+    const finish = (r: DeliverResult): void => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve(r);
+    };
+
+    const attempt = (): void => {
+      if (done) return;
+      let r: DeliverResult;
+      let nextAt: number | null;
+      try {
+        const out = this.tryReceive(subscriberId, true);
+        r = out.result;
+        nextAt = out.nextAt;
+      } catch (err) {
+        // 订阅被删等错误不在接口错误模型内，等待路径直接兑现为空；
+        // 未知订阅在最初的同步校验里已经抛出。
+        r = { kind: 'empty' };
+        nextAt = null;
+      }
+      if (r.kind !== 'empty') {
+        finish(r);
+        return;
+      }
+      // empty：把本次等待纳入全局唤醒集合，并按剩余时间重挂超时。
+      waiter.nextAt = nextAt;
+      this.waiters.add(waiter);
+      this.refreshWake();
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        finish({ kind: 'empty' });
+        return;
+      }
+      // 释放之前的超时器再按剩余时间重挂，保证“按实际耗时”而非每轮重置。
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => finish({ kind: 'empty' }), remaining);
+    };
+
+    const waiter: Waiter = {
+      wake: attempt,
+      cancel: () => finish({ kind: 'empty' }),
+      nextAt: initialNextAt,
+    };
+
+    if (signal) {
+      onAbort = () => finish({ kind: 'empty' });
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    // 首轮的空结果已在 receiveWait 里算过，这里只登记等待，不重复开事务。
+    this.waiters.add(waiter);
+    this.refreshWake();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      finish({ kind: 'empty' });
+    } else {
+      timer = setTimeout(() => finish({ kind: 'empty' }), remaining);
+    }
+    return {
+      result,
+      cancel: () => finish({ kind: 'empty' }),
+    };
+  }
+
+  /**
+   * 服务关停：立刻兑现所有等待请求为 empty，并撤销定时唤醒登记。
+   * 之后新的等待请求也直接返回 empty。
+   */
+  close(): void {
+    this.closed = true;
+    if (this.wakeTimer) {
+      this.wakeTimer.cancel();
+      this.wakeTimer = null;
+    }
+    // 直接兑现为空，而不是唤醒后继续等待（closed 已让后续等待直接返回）。
+    const batch = [...this.waiters];
+    this.waiters.clear();
+    for (const w of batch) w.cancel();
   }
 
   /**

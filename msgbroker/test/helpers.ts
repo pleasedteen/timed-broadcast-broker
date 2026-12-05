@@ -31,6 +31,11 @@ export function makeBroker(start = T0, retentionMs = RETENTION): Harness {
 /** 关掉实例并丢弃数据目录。 */
 export function cleanup(h: Harness): void {
   try {
+    h.broker.close(); // 释放任何挂起的限时等待与到点定时器
+  } catch {
+    // 已关停则忽略
+  }
+  try {
     h.db.close();
   } catch {
     // reopen 后旧连接可能已关闭，忽略即可
@@ -40,6 +45,11 @@ export function cleanup(h: Harness): void {
 
 /** 用同一个数据文件重新打开代理，模拟进程重启（时钟从给定时刻继续）。 */
 export function reopen(h: Harness, now: number): Harness {
+  try {
+    h.broker.close(); // 释放旧实例可能挂起的等待与定时器
+  } catch {
+    // 忽略
+  }
   try {
     h.db.close();
   } catch {

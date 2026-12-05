@@ -46,6 +46,14 @@ export type DeliverResult =
       count: number;
     };
 
+/** 一次可取消的等待句柄，供服务层在连接断开/关停时立即释放等待资源。 */
+export interface WaitHandle {
+  /** 等待结果；被取消时以 { kind: 'empty' } 兑现。 */
+  readonly result: Promise<DeliverResult>;
+  /** 取消等待：清掉定时器与唤醒登记，result 立刻以 empty 兑现（幂等）。 */
+  cancel(): void;
+}
+
 export interface PublishResult {
   id: string;
   seq: number;
